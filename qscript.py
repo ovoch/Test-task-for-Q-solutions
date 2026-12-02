@@ -1,8 +1,11 @@
+import json
 import os
 import shutil
+import time
 from playwright.sync_api import sync_playwright
 
 PATH_TO_VIDEO_FOLDER = "./video"
+VIEWPORT = {"width": 1280, "height": 720}
 _ACTIVE_PAGE = None
 
 
@@ -39,11 +42,11 @@ def mouse_ui_overlay(context):
     (() => {
         if (window.top !== window) return;
 
-        let mouseX = 0;
-        let mouseY = 0;
+        let mouseX = 640;
+        let mouseY = 360;
         try {
-            mouseX = Number(sessionStorage.getItem('__mx__') || 0);
-            mouseY = Number(sessionStorage.getItem('__my__') || 0);
+            mouseX = Number(sessionStorage.getItem('__mx__') || 640);
+            mouseY = Number(sessionStorage.getItem('__my__') || 360);
         } catch (e) {}
 
         function placeCursor() {
@@ -98,6 +101,50 @@ def mouse_ui_overlay(context):
             document.body.appendChild(arrow);
             placeCursor();
         }
+
+        function showZoomRing(x, y, evType) {
+            if (!document.body) return;
+            const ring = document.createElement('div');
+            Object.assign(ring.style, {
+                position: 'fixed',
+                left: `${x}px`,
+                top: `${y}px`,
+                width: '30px',
+                height: '30px',
+                borderRadius: '50%',
+                border: `4px solid ${evType === 'in' ? '#00cc44' : '#ff6600'}`,
+                pointerEvents: 'none',
+                zIndex: '2147483646',
+                transform: 'translate(-50%, -50%) scale(0.7)',
+                opacity: '1',
+                transition: 'transform 0.4s ease-out, opacity 0.4s ease-out'
+            });
+            document.body.appendChild(ring);
+            setTimeout(() => {
+                ring.style.transform = 'translate(-50%, -50%) scale(2.5)';
+                ring.style.opacity = '0';
+            }, 20);
+            setTimeout(() => ring.remove(), 500);
+        }
+
+        async function triggerZoom(x, y) {
+            const px = typeof x === 'number' ? x : mouseX;
+            const py = typeof y === 'number' ? y : mouseY;
+            if (window.record_zoom_event) {
+                const evType = await window.record_zoom_event(px, py);
+                showZoomRing(px, py, evType);
+            }
+        }
+
+        window.__zoomAt = triggerZoom;
+        window.zoomAt = triggerZoom;
+
+        window.addEventListener('keydown', (e) => {
+            if (e.key === 'F5') {
+                e.preventDefault();
+                triggerZoom(mouseX, mouseY);
+            }
+        }, true);
 
         window.addEventListener('mousemove', (e) => {
             mouseX = e.clientX;
@@ -191,6 +238,10 @@ def ShowCallout(text, bgColor="yellow", textColor="black", fade=True):
         pass
 
 
+def ZoomAt(page, x, y):
+    page.evaluate("([px, py]) => window.__zoomAt(px, py)", [x, y])
+
+
 def handle_page(page):
     page.wait_for_load_state()
 
@@ -206,18 +257,21 @@ def get_user_agent(browser):
 def drag_cursor_to_searchbox(page):
     page.wait_for_selector('textarea[name="q"]', timeout=30000)
     searchbox = page.locator('textarea[name="q"]').bounding_box()
-    page.mouse.move(searchbox["x"] + 20, searchbox["y"] + 15, steps = 50)
-    page.mouse.click(searchbox["x"] + 20, searchbox["y"] + 15, button = "left")
+    x = searchbox["x"] + 20
+    y = searchbox["y"] + 15
+    page.mouse.move(x, y, steps=50)
+    page.mouse.click(x, y, button="left")
+    return x, y
 
 
 def keyboard_input(page, company_name, city):
     ShowCallout(f"Searching in {city}", "yellow", "black", True)
-    page.keyboard.type(f"Magento developer in {city}", delay = 100)
+    page.keyboard.type(f"Magento developer in {city}", delay=100)
 
 
 def drag_cursor_to_searchbutton(page):
     search_button = page.locator('button[aria-label="Search"]').bounding_box()
-    page.mouse.move(search_button["x"] + 40, search_button["y"] + 10, steps = 75)
+    page.mouse.move(search_button["x"] + 40, search_button["y"] + 10, steps=75)
     page.wait_for_timeout(300)
     page.keyboard.press("Enter")
     page.wait_for_timeout(2000)
@@ -229,10 +283,29 @@ def drag_cursor_to_first_result(page):
     page.wait_for_timeout(500)
     first_result = page.locator('a[data-testid="result-title-a"]').first
     first_result_href = first_result.bounding_box()
-    page.mouse.move(first_result_href["x"] + 30, first_result_href["y"] + 10, steps = 75)
+    page.mouse.move(first_result_href["x"] + 30, first_result_href["y"] + 10, steps=75)
     page.wait_for_timeout(500)
-    page.mouse.click(first_result_href["x"] + 30, first_result_href["y"] + 10, button = "left")
-    page.wait_for_timeout(300)
+    page.mouse.click(first_result_href["x"] + 30, first_result_href["y"] + 10, button="left")
+    page.wait_for_timeout(1500)
+
+
+def save_sidecar(video_path, events):
+    sidecar_path = f"{video_path}.zoom.json"
+    if not events:
+        if os.path.exists(sidecar_path):
+            os.remove(sidecar_path)
+        return None
+
+    data = {
+        "viewport": VIEWPORT,
+        "fps": 25,
+        "zoom_factor": 2.0,
+        "ramp_sec": 0.5,
+        "events": events,
+    }
+    with open(sidecar_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    return sidecar_path
 
 
 def CaptureVideo_Magento(
@@ -247,6 +320,8 @@ def CaptureVideo_Magento(
 ):
     global _ACTIVE_PAGE
     os.makedirs(PATH_TO_VIDEO_FOLDER, exist_ok=True)
+    zoom_events = []
+    is_zoomed = False
 
     try:
         with sync_playwright() as playwright:
@@ -266,23 +341,42 @@ def CaptureVideo_Magento(
                     ignore_default_args=["--enable-automation"],
                 )
 
+            ua = get_user_agent(browser)
             context = browser.new_context(
-                user_agent=get_user_agent(browser),
+                user_agent=ua,
                 locale="en-US",
-                viewport={"width": 1280, "height": 720},
+                viewport=VIEWPORT,
                 record_video_dir=PATH_TO_VIDEO_FOLDER,
-                record_video_size={"width": 1280, "height": 720},
+                record_video_size=VIEWPORT,
             )
 
+            start_time = time.monotonic()
+
+            def record_zoom_event(x, y):
+                nonlocal is_zoomed
+                is_zoomed = not is_zoomed
+                ev_type = "in" if is_zoomed else "out"
+                zoom_events.append({
+                    "t": round(max(0.0, time.monotonic() - start_time), 3),
+                    "x": round(x),
+                    "y": round(y),
+                    "type": ev_type,
+                })
+                return ev_type
+
+            context.expose_function("record_zoom_event", record_zoom_event)
             hide_automation(context)
             mouse_ui_overlay(context)
             page = context.new_page()
+            start_time = time.monotonic()
             _ACTIVE_PAGE = page
 
             page.goto(url, timeout=60000)
 
-            drag_cursor_to_searchbox(page)
+            sx, sy = drag_cursor_to_searchbox(page)
+            ZoomAt(page, sx, sy)
             keyboard_input(page, company_name, city)
+            ZoomAt(page, sx, sy)
             drag_cursor_to_searchbutton(page)
             drag_cursor_to_first_result(page)
 
@@ -298,6 +392,8 @@ def CaptureVideo_Magento(
             if os.path.exists(final_path):
                 os.remove(final_path)
             shutil.move(temp_path, final_path)
+
+            save_sidecar(final_path, zoom_events)
             return final_path
 
     except Exception as e:

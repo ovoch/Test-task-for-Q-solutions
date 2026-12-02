@@ -1,2 +1,10 @@
-__pycache*
-videos*
+__pycache__/
+.pytest_cache/
+.env
+*.db
+*.db-shm
+*.db-wal
+video/*
+!video/.gitkeep
+uploads/*
+!uploads/.gitkeep
