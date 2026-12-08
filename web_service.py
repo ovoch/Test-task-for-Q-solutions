@@ -1,10 +1,12 @@
+import csv
+import io
 import os
 import re
 import time
 from urllib.parse import quote, urlsplit, urlunsplit
-from flask import Flask, g, jsonify, request, send_from_directory
+from flask import Flask, g, jsonify, render_template_string, request, send_from_directory
 from sqlalchemy import Column, DateTime, ForeignKey, Integer, Text, create_engine, func, select, text
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import declarative_base, sessionmaker
@@ -13,6 +15,21 @@ from apply_zoom import apply_zoom
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 UPLOADS_DIR = os.path.join(BASE_DIR, "uploads")
 MEDIA_TYPES = {".webm": "video/webm", ".mp4": "video/mp4", ".ogv": "video/ogg"}
+
+UPLOAD_FORM_HTML = """
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Upload Companies</title></head>
+<body>
+  <h2>Upload Companies CSV</h2>
+  <form method="post" action="/upload_companies" enctype="multipart/form-data">
+    <input type="file" name="file" accept=".csv" required>
+    <button type="submit">Upload</button>
+  </form>
+  <p><a href="/companies">Show all companies (JSON)</a></p>
+</body>
+</html>
+"""
 
 DATABASE_URL = URL.create(
     "postgresql+psycopg2",
@@ -48,6 +65,32 @@ class VideoJob(Base):
     video_id = Column(Integer, ForeignKey("videos.id", ondelete = "CASCADE"), nullable = False)
     status = Column(Text, nullable = False, default = "pending")
     error = Column(Text, nullable = True)
+    created_at = Column(DateTime(timezone = True), nullable = False, server_default = func.now())
+    updated_at = Column(DateTime(timezone = True), nullable = False, server_default = func.now())
+
+
+class Company(Base):
+    __tablename__ = "companies"
+
+    id = Column(Integer, primary_key = True, autoincrement = True)
+    company_name = Column(Text, nullable = False, unique = True)
+    language = Column(Text, nullable = True)
+    country = Column(Text, nullable = True)
+    postcode = Column(Text, nullable = True)
+    city = Column(Text, nullable = True)
+    street = Column(Text, nullable = True)
+    house_no = Column(Text, nullable = True)
+    web = Column(Text, nullable = True)
+    status = Column(Integer, nullable = True)
+    impressum_url = Column(Text, nullable = True)
+    legal_name = Column(Text, nullable = True)
+    postal_address = Column(Text, nullable = True)
+    handelsregister = Column(Text, nullable = True)
+    vat_number = Column(Text, nullable = True)
+    phone = Column(Text, nullable = True)
+    email = Column(Text, nullable = True)
+    responsible_person = Column(Text, nullable = True)
+    raw_json = Column(JSONB, nullable = True)
     created_at = Column(DateTime(timezone = True), nullable = False, server_default = func.now())
     updated_at = Column(DateTime(timezone = True), nullable = False, server_default = func.now())
 
@@ -112,13 +155,82 @@ class VideoRepository:
         return job.id
 
 
+class CompanyRepository:
+    def __init__(self, session):
+        self.session = session
+
+    def get_all(self, status = None):
+        stmt = select(Company)
+        if status is not None:
+            stmt = stmt.where(Company.status == status)
+        stmt = stmt.order_by(Company.id)
+        return self.session.execute(stmt).scalars().all()
+
+    def get_by_name(self, company_name):
+        return self.session.execute(
+            select(Company).where(Company.company_name == company_name)
+        ).scalar_one_or_none()
+
+    def upsert_csv_rows(self, rows):
+        imported = 0
+        updated = 0
+        total_rows = 0
+
+        for row in rows:
+            clean = {
+                (k.strip() if k else ""): (v.strip() if v else "")
+                for k, v in row.items()
+            }
+            name = clean.get("Company Name")
+            if not name:
+                continue
+
+            total_rows += 1
+            stmt = insert(Company).values(
+                company_name = name,
+                language = clean.get("Language") or None,
+                country = clean.get("Country") or None,
+                postcode = clean.get("Postcode") or None,
+                city = clean.get("City") or None,
+                street = clean.get("Street") or None,
+                house_no = clean.get("HouseNo") or None,
+                web = clean.get("Web") or None,
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements = ["company_name"],
+                set_ = {
+                    "language": stmt.excluded.language,
+                    "country": stmt.excluded.country,
+                    "postcode": stmt.excluded.postcode,
+                    "city": stmt.excluded.city,
+                    "street": stmt.excluded.street,
+                    "house_no": stmt.excluded.house_no,
+                    "web": stmt.excluded.web,
+                    "updated_at": func.now(),
+                },
+            ).returning(text("(xmax = 0)"))
+
+            was_inserted = self.session.execute(stmt).scalar_one()
+            if was_inserted:
+                imported += 1
+            else:
+                updated += 1
+
+        self.session.commit()
+        return imported, updated, total_rows
+
+
 def init_db():
+    schema_path = os.path.join(BASE_DIR, "schema.sql")
     for attempt in range(1, 31):
         try:
             Base.metadata.create_all(engine)
             with engine.begin() as conn:
                 conn.execute(text("ALTER TABLE videos ADD COLUMN IF NOT EXISTS sidecar_path TEXT"))
                 conn.execute(text("ALTER TABLE videos ADD COLUMN IF NOT EXISTS processed_video_url TEXT"))
+                if os.path.exists(schema_path):
+                    with open(schema_path, "r", encoding = "utf-8") as f:
+                        conn.execute(text(f.read()))
             return
         except SQLAlchemyError as e:
             print(f"Database is not ready ({attempt}/30): {e}", flush = True)
@@ -183,6 +295,32 @@ def job_to_dict(job, video):
         "error": job.error,
         "video_url": video.video_url if video else None,
         "processed_video_url": video.processed_video_url if video else None,
+    }
+
+
+def company_to_dict(company):
+    return {
+        "id": company.id,
+        "company_name": company.company_name,
+        "language": company.language,
+        "country": company.country,
+        "postcode": company.postcode,
+        "city": company.city,
+        "street": company.street,
+        "house_no": company.house_no,
+        "web": company.web,
+        "status": company.status,
+        "impressum_url": company.impressum_url,
+        "legal_name": company.legal_name,
+        "postal_address": company.postal_address,
+        "handelsregister": company.handelsregister,
+        "vat_number": company.vat_number,
+        "phone": company.phone,
+        "email": company.email,
+        "responsible_person": company.responsible_person,
+        "raw_json": company.raw_json,
+        "created_at": company.created_at.isoformat() if company.created_at else None,
+        "updated_at": company.updated_at.isoformat() if company.updated_at else None,
     }
 
 
@@ -313,6 +451,45 @@ def get_videos():
         }
         for video in videos
     ])
+
+
+@app.route("/upload_companies", methods = ["GET", "POST"])
+def upload_companies():
+    if request.method == "GET":
+        return render_template_string(UPLOAD_FORM_HTML)
+
+    file = request.files.get("file")
+    if file is None and request.files:
+        file = next(iter(request.files.values()))
+    if file is None or not file.filename:
+        return jsonify({"error": "CSV file is required"}), 400
+
+    csv_text = file.read().decode("utf-8-sig")
+    reader = csv.DictReader(io.StringIO(csv_text), delimiter = ";", quotechar = '"')
+    imported, updated, total_rows = CompanyRepository(get_db()).upsert_csv_rows(reader)
+    return jsonify({"imported": imported, "updated": updated, "total_rows": total_rows})
+
+
+@app.route("/companies", methods = ["GET"])
+def list_companies():
+    status_arg = request.args.get("status")
+    status_val = None
+    if status_arg is not None and status_arg != "":
+        try:
+            status_val = int(status_arg)
+        except ValueError:
+            return jsonify({"error": "status must be an integer"}), 400
+
+    companies = CompanyRepository(get_db()).get_all(status = status_val)
+    return jsonify([company_to_dict(c) for c in companies])
+
+
+@app.route("/companies/<path:company_name>", methods = ["GET"])
+def get_company(company_name):
+    company = CompanyRepository(get_db()).get_by_name(company_name)
+    if company is None:
+        return jsonify({"error": "Company not found"}), 404
+    return jsonify(company_to_dict(company))
 
 
 if __name__ == "__main__":
