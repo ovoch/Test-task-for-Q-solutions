@@ -8,3 +8,6 @@ video/*
 !video/.gitkeep
 uploads/*
 !uploads/.gitkeep
+checkout_screenshots/
+results.json
+results_*.json
