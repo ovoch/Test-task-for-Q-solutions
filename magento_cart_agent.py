@@ -548,7 +548,7 @@ async def run_all(args):
                 error_msg = str(e)
                 print(f"[{url}] Agent error: {e}", flush = True)
 
-            # Independent ground-truth verification over CDP
+            
             cart = await read_magento_cart_over_cdp(CDP_URL, url)
             site_info = await inspect_site_over_cdp(CDP_URL, url)
 

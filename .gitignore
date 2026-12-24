@@ -11,3 +11,7 @@ uploads/*
 checkout_screenshots/
 results.json
 results_*.json
+.chrome-profile/
+recorded_videos/
+extensions/
+task5_results.json
