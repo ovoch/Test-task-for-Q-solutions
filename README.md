@@ -63,6 +63,16 @@ py apply_zoom.py --video video/TechCorp_Solutions.webm --ffmpeg /path/to/ffmpeg
 - `GET /get_video_url?company_name=<name>` — Get `video_url` and `processed_video_url`.
 - `GET /videos` — List all videos stored in PostgreSQL.
 - `GET /media/<filename>` — Stream raw or processed video.
+- `GET /watch?id=<token>` — Shareable HTML5 video player page for a company's opaque token.
+- `POST /watch_progress` — Record watched seconds (`> 5` s) into `companies.video_opened`.
+
+## Shareable Video Links (`make_video_links.py`)
+
+Set `VIDEO_LINK_SECRET` and `VIDEO_BASE_URL` in `.env` (never commit `.env`), then generate and print `/watch?id=...` links for companies that have uploaded videos:
+```bash
+py make_video_links.py --base-url http://localhost:8000
+```
+Optional flags: `--company "Rupp Test GmbH"`, `--force`.
 
 ## Tests
 

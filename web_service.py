@@ -1,9 +1,13 @@
 import csv
+import hashlib
+import hmac
 import io
+import math
 import os
 import re
 import time
 from urllib.parse import quote, urlsplit, urlunsplit
+import psycopg2
 from flask import Flask, g, jsonify, render_template_string, request, send_from_directory
 from sqlalchemy import Column, DateTime, ForeignKey, Integer, Text, create_engine, func, select, text
 from sqlalchemy.dialects.postgresql import JSONB, insert
@@ -27,6 +31,84 @@ UPLOAD_FORM_HTML = """
     <button type="submit">Upload</button>
   </form>
   <p><a href="/companies">Show all companies (JSON)</a></p>
+</body>
+</html>
+"""
+
+WATCH_HTML = """
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{{ company_name }} — video</title>
+</head>
+<body>
+  <video id="player" width="640" height="360" controls>
+    <source src="{{ video_url }}" type="{{ mime_type }}">
+    Your browser does not support HTML5 video.
+  </video>
+  <div id="endscreen" hidden>
+    <a href="https://demo.magento.qaddress.com" target="_blank" rel="noopener">
+      Try our Demo Shop
+    </a>
+  </div>
+  <script>
+    const TOKEN_FROM_URL = {{ token | tojson }};
+    let watched = 0;
+    let lastTs = null;
+    let lastReported = 0;
+    const video = document.getElementById('player');
+
+    function startTimer() {
+      if (lastTs === null && !video.paused && !video.ended) {
+        lastTs = Date.now();
+      }
+    }
+
+    function stopTimer() {
+      if (lastTs !== null) {
+        watched += (Date.now() - lastTs) / 1000;
+        lastTs = null;
+      }
+    }
+
+    function report() {
+      stopTimer();
+      const rounded = Math.round(watched * 10) / 10;
+      if (rounded <= 0 || rounded === lastReported) {
+        return;
+      }
+      lastReported = rounded;
+      const payload = JSON.stringify({ token: TOKEN_FROM_URL, seconds: rounded });
+      if (navigator.sendBeacon) {
+        const blob = new Blob([payload], { type: 'application/json' });
+        navigator.sendBeacon('/watch_progress', blob);
+      } else {
+        fetch('/watch_progress', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+          keepalive: true
+        });
+      }
+    }
+
+    function showEndScreen() {
+      document.getElementById('endscreen').hidden = false;
+    }
+
+    video.addEventListener('play', startTimer);
+    video.addEventListener('playing', startTimer);
+    video.addEventListener('pause', stopTimer);
+    video.addEventListener('seeking', stopTimer);
+    video.addEventListener('waiting', stopTimer);
+    video.addEventListener('ended', () => {
+      report();
+      showEndScreen();
+    });
+    window.addEventListener('pagehide', report);
+    window.addEventListener('beforeunload', report);
+  </script>
 </body>
 </html>
 """
@@ -91,6 +173,8 @@ class Company(Base):
     email = Column(Text, nullable = True)
     responsible_person = Column(Text, nullable = True)
     raw_json = Column(JSONB, nullable = True)
+    link_token = Column(Text, nullable = True, unique = True)
+    video_opened = Column(Integer, nullable = False, server_default = text("0"))
     created_at = Column(DateTime(timezone = True), nullable = False, server_default = func.now())
     updated_at = Column(DateTime(timezone = True), nullable = False, server_default = func.now())
 
@@ -319,13 +403,33 @@ def company_to_dict(company):
         "email": company.email,
         "responsible_person": company.responsible_person,
         "raw_json": company.raw_json,
+        "link_token": company.link_token,
+        "video_opened": company.video_opened,
         "created_at": company.created_at.isoformat() if company.created_at else None,
         "updated_at": company.updated_at.isoformat() if company.updated_at else None,
     }
 
 
+def get_pg_conn():
+    return psycopg2.connect(
+        host = os.getenv("DB_HOST", "localhost"),
+        port = int(os.getenv("DB_PORT", "5432")),
+        dbname = os.getenv("DB_NAME", "videos"),
+        user = os.getenv("DB_USER", "video_user"),
+        password = os.getenv("DB_PASSWORD", ""),
+    )
+
+
+def generate_link_token(company_id, secret = None):
+    key = secret if secret is not None else os.getenv("VIDEO_LINK_SECRET", "")
+    if not key:
+        raise RuntimeError("VIDEO_LINK_SECRET is not set")
+    return hmac.new(key.encode("utf-8"), str(company_id).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
 os.makedirs(UPLOADS_DIR, exist_ok = True)
-init_db()
+if os.getenv("SKIP_INIT_DB") != "1":
+    init_db()
 
 app = Flask(__name__)
 
@@ -490,6 +594,97 @@ def get_company(company_name):
     if company is None:
         return jsonify({"error": "Company not found"}), 404
     return jsonify(company_to_dict(company))
+
+
+@app.route("/watch", methods = ["GET"])
+def watch_video():
+    token = (request.args.get("id") or "").strip()
+    if not token:
+        return "id parameter is required", 400
+
+    conn = get_pg_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT c.id, c.company_name, v.video_url
+                FROM companies c
+                JOIN videos v ON v.company_name = c.company_name
+                WHERE c.link_token = %s
+                """,
+                (token,),
+            )
+            row = cur.fetchone()
+    finally:
+        conn.close()
+
+    if not row or not row[2]:
+        return "link invalid or unknown", 404
+
+    company_name = row[1]
+    video_url = row[2]
+    extension = os.path.splitext(urlsplit(video_url).path)[1].lower()
+    mime_type = MEDIA_TYPES.get(extension, "video/webm")
+    return render_template_string(
+        WATCH_HTML,
+        company_name = company_name,
+        video_url = video_url,
+        mime_type = mime_type,
+        token = token,
+    )
+
+
+@app.route("/watch_progress", methods = ["POST"])
+def watch_progress():
+    data = request.get_json(force = True, silent = True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid JSON body"}), 400
+
+    raw_token = data.get("token")
+    token = raw_token.strip() if isinstance(raw_token, str) else ""
+    if not token:
+        return jsonify({"error": "token is required"}), 400
+
+    raw_seconds = data.get("seconds")
+    if isinstance(raw_seconds, bool) or raw_seconds is None:
+        return jsonify({"error": "seconds must be a finite non-negative number"}), 400
+    try:
+        seconds = float(raw_seconds)
+    except (TypeError, ValueError):
+        return jsonify({"error": "seconds must be a finite non-negative number"}), 400
+
+    if not math.isfinite(seconds) or seconds < 0:
+        return jsonify({"error": "seconds must be a finite non-negative number"}), 400
+
+    seconds = min(seconds, 86400.0)
+
+    conn = get_pg_conn()
+    try:
+        if seconds <= 5.0:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1 FROM companies WHERE link_token = %s", (token,))
+                if cur.fetchone() is None:
+                    return jsonify({"error": "link invalid or unknown"}), 404
+            return jsonify({"status": "ignored", "stored": False})
+
+        stored_seconds = max(6, int(round(seconds)))
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE companies
+                SET video_opened = GREATEST(video_opened, %s), updated_at = NOW()
+                WHERE link_token = %s
+                RETURNING video_opened
+                """,
+                (stored_seconds, token),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return jsonify({"error": "link invalid or unknown"}), 404
+        conn.commit()
+        return jsonify({"status": "ok", "video_opened": row[0]})
+    finally:
+        conn.close()
 
 
 if __name__ == "__main__":

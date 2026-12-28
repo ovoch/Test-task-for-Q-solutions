@@ -9,7 +9,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY web_service.py app.wsgi apply_zoom.py worker.py schema.sql impressum.py enrich_companies.py ./
+COPY web_service.py app.wsgi apply_zoom.py worker.py schema.sql impressum.py enrich_companies.py make_video_links.py ./
 COPY apache.conf /etc/apache2/sites-available/video_service.conf
 
 RUN mod_wsgi-express module-config > /etc/apache2/mods-available/wsgi.load \
